@@ -1,0 +1,62 @@
+name: Publish
+
+# CueCall's private build pushes CueCall.apk, cuecall-server.zip, the USB stick and BUILD (e.g. "build-6")
+# to the `incoming` branch with a deploy key, together with this file. This turns them into a public release.
+# The USB stick is bigger than the 100 MB a git push allows per file, so it arrives in pieces
+# (cuecall-usb.zip.part-00, -01, …) with a checksum; they are joined back into one cuecall-usb.zip here.
+on:
+  push:
+    branches: [incoming]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: incoming }
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(tr -d '[:space:]' < BUILD)
+          N=${TAG#build-}
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "$TAG already published"; exit 0; fi
+          FILES="CueCall.apk cuecall-server.zip"
+          if [ -f CueCall-Guide.pdf ]; then FILES="$FILES CueCall-Guide.pdf"; fi
+          if ls cuecall-usb.zip.part-* >/dev/null 2>&1; then cat cuecall-usb.zip.part-* > cuecall-usb.zip; fi
+          if [ -f cuecall-usb.zip ]; then
+            if [ ! -f cuecall-usb.zip.sha256 ] || sha256sum -c cuecall-usb.zip.sha256; then FILES="$FILES cuecall-usb.zip"
+            else echo "::warning::USB stick checksum mismatch; publishing without it"; fi
+          fi
+          gh release create "$TAG" $FILES --target main \
+            --title "CueCall build $N" --latest \
+            --notes "Android host app (tablet or phone): CueCall.apk. Show server for Windows, Mac or Raspberry Pi: cuecall-server.zip (needs Node.js 18 or newer). USB stick: cuecall-usb.zip; extract it onto a USB stick and open START HERE (one double-click runs CueCall on Windows or a Mac, nothing to install). Instructions to print or share: CueCall-Guide.pdf. All are the same build and work together."
+
+      # The first time a release carries the USB stick, list it in this repo's README too (once; later
+      # releases find it already there). Nothing changes here until a stick is actually published.
+      - name: List the USB stick in the README
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(tr -d '[:space:]' < BUILD)
+          gh release view "$TAG" --json assets -q '.assets[].name' | grep -qx cuecall-usb.zip || { echo "no USB stick in $TAG"; exit 0; }
+          gh api "repos/$GITHUB_REPOSITORY/contents/README.md?ref=main" > /tmp/readme.json
+          python3 - <<'PY' || exit 0
+          import base64, json, sys
+          r = json.load(open('/tmp/readme.json')); text = base64.b64decode(r['content']).decode()
+          if 'cuecall-usb.zip' in text: print('README already lists the USB stick'); sys.exit(1)
+          line = ("- **cuecall-usb.zip**: CueCall on a USB stick. Extract it onto a stick and open START HERE: one double-click "
+                  "runs CueCall on Windows or a Mac with nothing to install, and the Android app installs from the stick too.\n")
+          out, done = [], False
+          for l in text.splitlines(keepends=True):
+              out.append(l)
+              if not done and l.startswith('- **cuecall-server.zip**'): out.append(line); done = True
+          if not done: print('no download list found in README'); sys.exit(1)
+          open('/tmp/README.new', 'w').write(''.join(out)); open('/tmp/readme.sha', 'w').write(r['sha'])
+          PY
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/README.md" -f branch=main -f sha="$(cat /tmp/readme.sha)" \
+            -f message="List the USB stick download" -f content="$(base64 -w0 /tmp/README.new)" >/dev/null && echo "README now lists the USB stick"
